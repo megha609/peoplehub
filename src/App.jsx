@@ -198,6 +198,75 @@ function getGodownNames(catalogs, godown) {
     : [godown];
 }
 
+function getStaffAssignmentType(profile) {
+  const hasGodown = Object.hasOwn(profile, "godown") ||
+    Object.hasOwn(profile, "godownId");
+  const hasDepartment = Object.hasOwn(profile, "department") ||
+    Object.hasOwn(profile, "departmentId");
+  if (hasGodown === hasDepartment) return null;
+  return hasDepartment ? "department" : "godown";
+}
+
+function isValidStaffProfile(profile, catalogs) {
+  if (profile?.role !== "Staff") return true;
+  const assignmentType = getStaffAssignmentType(profile);
+  if (assignmentType === "department") {
+    const department = catalogs.departments[profile.departmentId];
+    return (
+      typeof profile.departmentId === "string" &&
+      typeof profile.department === "string" &&
+      !Object.hasOwn(profile, "godown") &&
+      !Object.hasOwn(profile, "godownId") &&
+      Boolean(
+        department &&
+        (department.name === profile.department ||
+          department.legacyAliases?.includes(profile.department)),
+      )
+    );
+  }
+  return (
+    assignmentType === "godown" &&
+    typeof profile.godown === "string" &&
+    (typeof profile.godownId === "string" ||
+      Boolean(findCatalogEntryByName(catalogs.godowns, profile.godown))) &&
+    !Object.hasOwn(profile, "department") &&
+    !Object.hasOwn(profile, "departmentId")
+  );
+}
+
+function isValidAccountProfile(profile, catalogs) {
+  if (profile?.role === "Staff") {
+    return isValidStaffProfile(profile, catalogs);
+  }
+  if (profile?.role === "Admin") {
+    return (
+      profile.godown === null &&
+      !Object.hasOwn(profile, "godownId") &&
+      !Object.hasOwn(profile, "department") &&
+      !Object.hasOwn(profile, "departmentId")
+    );
+  }
+  if (profile?.role === "SuperAdmin") {
+    return (
+      (!Object.hasOwn(profile, "godown") || profile.godown === null) &&
+      !Object.hasOwn(profile, "godownId") &&
+      !Object.hasOwn(profile, "department") &&
+      !Object.hasOwn(profile, "departmentId")
+    );
+  }
+  return false;
+}
+
+async function getStaffProfileCatalogs(profile) {
+  if (getStaffAssignmentType(profile) !== "department") {
+    return seededOrgCatalogs;
+  }
+  const snapshot = await getDoc(doc(db, "settings", "catalogs"));
+  return snapshot.exists()
+    ? normalizeOrgCatalogs(snapshot.data())
+    : { ...seededOrgCatalogs, departments: {} };
+}
+
 function createAnalyticsAttendanceQuery(from, to, godownNames, cursor = null) {
   const constraints = [
     where("date", ">=", from),
@@ -218,17 +287,21 @@ function createAnalyticsAttendanceQuery(from, to, godownNames, cursor = null) {
 function createEmployeeAuditQuery(
   employeeId,
   role,
+  assignmentType,
   godown,
   godownId,
+  departmentId,
   range,
   cursor = null,
 ) {
   const constraints = [where("employeeId", "==", String(employeeId))];
   if (role === "Staff") {
     constraints.push(
-      godownId
-        ? or(where("godown", "==", godown), where("godownId", "==", godownId))
-        : where("godown", "==", godown),
+      assignmentType === "department"
+        ? where("departmentId", "==", departmentId)
+        : godownId
+          ? or(where("godown", "==", godown), where("godownId", "==", godownId))
+          : where("godown", "==", godown),
     );
   }
   if (range.from) {
@@ -317,6 +390,7 @@ function App() {
   const reportAttendanceCursor = useRef(null);
   const analyticsAttendanceRequestId = useRef(0);
   const dailyAttendanceRequestId = useRef(0);
+  const profileUpdateRequestId = useRef(0);
   const isSuperAdmin =
     SUPER_ADMIN_UIDS.includes(currentUser?.id) &&
     currentUser?.role === "SuperAdmin";
@@ -330,12 +404,19 @@ function App() {
     isAdmin && activeDepartmentId !== "All departments"
       ? orgCatalogs.departments[activeDepartmentId]?.name || "All departments"
       : scopedGodown;
-  const currentUserGodownName =
-    catalogEntries(orgCatalogs.godowns, { includeArchived: true }).find(
-      (entry) => entry.id === currentUser?.godownId,
-    )?.name || currentUser?.godown;
+  const currentUserAssignmentType =
+    currentUser?.assignmentType ||
+    (currentUser?.departmentId ? "department" : "godown");
+  const currentUserAssignmentName =
+    currentUserAssignmentType === "department"
+      ? catalogEntries(orgCatalogs.departments, { includeArchived: true }).find(
+        (entry) => entry.id === currentUser?.departmentId,
+      )?.name || currentUser?.department
+      : catalogEntries(orgCatalogs.godowns, { includeArchived: true }).find(
+        (entry) => entry.id === currentUser?.godownId,
+      )?.name || currentUser?.godown;
   const attendanceScopeKey = currentUser
-    ? `${currentUser.id}|${currentUser.role}|${scopedGodown}|${currentUser.godownId || ""}`
+    ? `${currentUser.id}|${currentUser.role}|${currentUserAssignmentType}|${scopedGodown || ""}|${currentUser.godownId || ""}|${currentUser.departmentId || ""}`
     : "";
   const dailyAttendanceKey = attendanceScopeKey
     ? `${attendanceScopeKey}|${selectedDate}`
@@ -518,24 +599,33 @@ function App() {
       const snapshots =
         currentUser.role !== "Staff"
           ? [await getDocs(employeesCollection)]
-          : await Promise.all([
-            getDocs(
-              query(
-                employeesCollection,
-                where("godown", "==", currentUser.godown),
-              ),
-            ),
-            ...(currentUser.godownId
-              ? [
-                getDocs(
-                  query(
-                    employeesCollection,
-                    where("godownId", "==", currentUser.godownId),
-                  ),
+          : currentUserAssignmentType === "department"
+            ? [
+              await getDocs(
+                query(
+                  employeesCollection,
+                  where("departmentId", "==", currentUser.departmentId),
                 ),
-              ]
-              : []),
-          ]);
+              ),
+            ]
+            : await Promise.all([
+              getDocs(
+                query(
+                  employeesCollection,
+                  where("godown", "==", currentUser.godown),
+                ),
+              ),
+              ...(currentUser.godownId
+                ? [
+                  getDocs(
+                    query(
+                      employeesCollection,
+                      where("godownId", "==", currentUser.godownId),
+                    ),
+                  ),
+                ]
+                : []),
+            ]);
       if (requestId !== employeeRequestId.current) return false;
 
       const employeeDocs = new Map(
@@ -621,22 +711,30 @@ function App() {
           ]
           : isAdmin
             ? [query(attendanceCollection, ...constraints)]
-            : [
-              query(
-                attendanceCollection,
-                ...constraints,
-                where("godown", "==", currentUser.godown),
-              ),
-              ...(currentUser.godownId
-                ? [
-                  query(
-                    attendanceCollection,
-                    ...constraints,
-                    where("godownId", "==", currentUser.godownId),
-                  ),
-                ]
-                : []),
-            ];
+            : currentUserAssignmentType === "department"
+              ? [
+                query(
+                  attendanceCollection,
+                  ...constraints,
+                  where("departmentId", "==", currentUser.departmentId),
+                ),
+              ]
+              : [
+                query(
+                  attendanceCollection,
+                  ...constraints,
+                  where("godown", "==", currentUser.godown),
+                ),
+                ...(currentUser.godownId
+                  ? [
+                    query(
+                      attendanceCollection,
+                      ...constraints,
+                      where("godownId", "==", currentUser.godownId),
+                    ),
+                  ]
+                  : []),
+              ];
       const snapshots = await Promise.all(
         attendanceQueries.map((attendanceQuery) => getDocs(attendanceQuery)),
       );
@@ -1012,22 +1110,30 @@ function App() {
           ]
           : isAdmin
             ? [query(attendanceCollection, ...constraints)]
-            : [
-              query(
-                attendanceCollection,
-                ...constraints,
-                where("godown", "==", currentUser.godown),
-              ),
-              ...(currentUser.godownId
-                ? [
-                  query(
-                    attendanceCollection,
-                    ...constraints,
-                    where("godownId", "==", currentUser.godownId),
-                  ),
-                ]
-                : []),
-            ];
+            : currentUserAssignmentType === "department"
+              ? [
+                query(
+                  attendanceCollection,
+                  ...constraints,
+                  where("departmentId", "==", currentUser.departmentId),
+                ),
+              ]
+              : [
+                query(
+                  attendanceCollection,
+                  ...constraints,
+                  where("godown", "==", currentUser.godown),
+                ),
+                ...(currentUser.godownId
+                  ? [
+                    query(
+                      attendanceCollection,
+                      ...constraints,
+                      where("godownId", "==", currentUser.godownId),
+                    ),
+                  ]
+                  : []),
+              ];
       const snapshots = await Promise.all(
         attendanceQueries.map((attendanceQuery) => getDocs(attendanceQuery)),
       );
@@ -1132,6 +1238,12 @@ function App() {
                   : profile.role,
               godown: profile.godown,
               godownId: profile.godownId || null,
+              department: profile.department,
+              departmentId: profile.departmentId || null,
+              assignmentType:
+                profile.role === "Staff"
+                  ? getStaffAssignmentType(profile)
+                  : null,
               active: profile.active === true,
             };
           })
@@ -1196,7 +1308,8 @@ function App() {
 
     return onSnapshot(
       doc(db, "users", currentUser.id),
-      (profileSnapshot) => {
+      async (profileSnapshot) => {
+        const requestId = ++profileUpdateRequestId.current;
         const profile = profileSnapshot.data();
         const isProtectedSuperAdmin =
           SUPER_ADMIN_UIDS.includes(currentUser.id) &&
@@ -1207,20 +1320,30 @@ function App() {
           isProtectedSuperAdmin ||
           profile?.role === "Admin" ||
           profile?.role === "Staff";
-        const validGodown =
-          role !== "Staff" ||
-          (typeof profile?.godown === "string" &&
-            (typeof profile?.godownId === "string" ||
-              Boolean(
-                findCatalogEntryByName(orgCatalogs.godowns, profile.godown),
-              )));
+        let validProfile = false;
+        if (role === "Staff") {
+          try {
+            const catalogs = await getStaffProfileCatalogs(profile);
+            validProfile = isValidAccountProfile(profile, catalogs);
+          } catch (error) {
+            console.error(
+              "Could not validate the signed-in Staff assignment.",
+              error,
+            );
+            return;
+          }
+        } else {
+          validProfile = isValidAccountProfile(profile, seededOrgCatalogs);
+        }
 
         if (
+          requestId !== profileUpdateRequestId.current ||
           !profileSnapshot.exists() ||
           profile?.active !== true ||
           !validRole ||
-          !validGodown
+          !validProfile
         ) {
+          if (requestId !== profileUpdateRequestId.current) return;
           setCurrentUser(null);
           setUserAccounts([]);
           void firebaseSignOut(auth).catch((error) => {
@@ -1238,12 +1361,37 @@ function App() {
             ? {
               ...previous,
               role,
-              godown: role === "Staff" ? profile.godown : null,
-              godownId: role === "Staff" ? profile.godownId || null : null,
+              assignmentType:
+                role === "Staff" ? getStaffAssignmentType(profile) : null,
+              godown:
+                role === "Staff" &&
+                  getStaffAssignmentType(profile) === "godown"
+                  ? profile.godown
+                  : null,
+              godownId:
+                role === "Staff" &&
+                  getStaffAssignmentType(profile) === "godown"
+                  ? profile.godownId || null
+                  : null,
+              department:
+                role === "Staff" &&
+                  getStaffAssignmentType(profile) === "department"
+                  ? profile.department
+                  : null,
+              departmentId:
+                role === "Staff" &&
+                  getStaffAssignmentType(profile) === "department"
+                  ? profile.departmentId
+                  : null,
             }
             : previous,
         );
-        setActiveGodown(role === "Staff" ? profile.godown : "All godowns");
+        setActiveGodown(
+          role === "Staff" &&
+            getStaffAssignmentType(profile) === "godown"
+            ? profile.godown
+            : "All godowns",
+        );
       },
       (error) => {
         console.error(
@@ -1311,17 +1459,12 @@ function App() {
             isProtectedSuperAdmin ||
             profile.role === "Admin" ||
             profile.role === "Staff";
-          const validGodown =
-            role !== "Staff" ||
-            (typeof profile.godown === "string" &&
-              (typeof profile.godownId === "string" ||
-                Boolean(
-                  findCatalogEntryByName(
-                    seededOrgCatalogs.godowns,
-                    profile.godown,
-                  ),
-                )));
-          if (profile.active !== true || !validRole || !validGodown) {
+          const profileCatalogs =
+            role === "Staff"
+              ? await getStaffProfileCatalogs(profile)
+              : seededOrgCatalogs;
+          const validProfile = isValidAccountProfile(profile, profileCatalogs);
+          if (profile.active !== true || !validRole || !validProfile) {
             setAuthError(
               "Your account is inactive or its access profile is invalid. Contact an administrator.",
             );
@@ -1351,17 +1494,34 @@ function App() {
               "User",
             email: firebaseUser.email || "",
             role,
+            assignmentType:
+              role === "Staff" ? getStaffAssignmentType(profile) : null,
             godown:
-              role === "Admin" || role === "SuperAdmin" ? null : profile.godown,
+              role === "Staff" &&
+                getStaffAssignmentType(profile) === "godown"
+                ? profile.godown
+                : null,
             godownId:
-              role === "Admin" || role === "SuperAdmin"
-                ? null
-                : profile.godownId || null,
+              role === "Staff" &&
+                getStaffAssignmentType(profile) === "godown"
+                ? profile.godownId || null
+                : null,
+            department:
+              role === "Staff" &&
+                getStaffAssignmentType(profile) === "department"
+                ? profile.department
+                : null,
+            departmentId:
+              role === "Staff" &&
+                getStaffAssignmentType(profile) === "department"
+                ? profile.departmentId
+                : null,
           });
           setActiveGodown(
-            role === "Admin" || role === "SuperAdmin"
-              ? "All godowns"
-              : profile.godown,
+            role === "Staff" &&
+              getStaffAssignmentType(profile) === "godown"
+              ? profile.godown
+              : "All godowns",
           );
           if (isCurrentCheck(checkId, firebaseUser.uid)) {
             setAuthError("");
@@ -1440,18 +1600,25 @@ function App() {
     }
     const email = details.email.trim();
     const role = details.role;
-    const godownEntry =
+    const assignmentType = details.assignmentType;
+    const assignmentEntry =
       role === "Staff"
-        ? godownEntries.find((entry) => entry.id === details.godownId)
+        ? catalogEntries(
+          assignmentType === "department"
+            ? orgCatalogs.departments
+            : orgCatalogs.godowns,
+        ).find((entry) => entry.id === details.assignmentId)
         : null;
-    const godown = role === "Admin" ? null : godownEntry?.name;
     if (
       !["Staff", "Admin"].includes(role) ||
-      (role === "Staff" && !godownEntry) ||
-      (role === "Admin" && details.godown !== null)
+      (role === "Staff" &&
+        (!["godown", "department"].includes(assignmentType) ||
+          !assignmentEntry)) ||
+      (role === "Admin" &&
+        (details.assignmentType || details.assignmentId))
     ) {
       throw new Error(
-        "Choose Staff with one configured godown or Admin with no godown.",
+        "Choose Staff with one active godown or department, or Admin with no assignment.",
       );
     }
     if (
@@ -1471,10 +1638,17 @@ function App() {
       await setDoc(doc(db, "users", credential.user.uid), {
         role,
         active: true,
-        godown,
-        ...(role === "Staff" && orgCatalogStored
-          ? { godownId: godownEntry.id }
-          : {}),
+        ...(role === "Admin"
+          ? { godown: null }
+          : assignmentType === "department"
+            ? {
+              department: assignmentEntry.name,
+              departmentId: assignmentEntry.id,
+            }
+            : {
+              godown: assignmentEntry.name,
+              godownId: assignmentEntry.id,
+            }),
         email,
         createdAt: serverTimestamp(),
       });
@@ -1529,34 +1703,44 @@ function App() {
     }
 
     const role = Object.hasOwn(changes, "role") ? changes.role : account.role;
-    const godownId = Object.hasOwn(changes, "godownId")
-      ? changes.godownId
-      : account.godownId;
-    const godownEntry =
-      role === "Staff"
-        ? catalogEntries(orgCatalogs.godowns, { includeArchived: true }).find(
-          (entry) => entry.id === godownId,
+    const accountAssignmentType =
+      account.assignmentType ||
+      (account.departmentId ? "department" : "godown");
+    const assignmentType = Object.hasOwn(changes, "assignmentType")
+      ? changes.assignmentType
+      : accountAssignmentType;
+    const assignmentId = Object.hasOwn(changes, "assignmentId")
+      ? changes.assignmentId
+      : assignmentType === "department"
+        ? account.departmentId
+        : account.godownId ||
+          findCatalogEntryByName(orgCatalogs.godowns, account.godown)?.id;
+    const assignmentCatalog =
+      assignmentType === "department"
+        ? orgCatalogs.departments
+        : orgCatalogs.godowns;
+    const assignmentEntry =
+      role === "Staff" && ["godown", "department"].includes(assignmentType)
+        ? catalogEntries(assignmentCatalog, { includeArchived: true }).find(
+          (entry) => entry.id === assignmentId,
         )
         : null;
-    const changingGodown = godownId !== account.godownId;
     const changingAssignment =
-      Object.hasOwn(changes, "godownId") ||
-      (Object.hasOwn(changes, "role") && role !== account.role);
-    const godown =
-      role === "Admin"
-        ? null
-        : godownId === account.godownId
-          ? account.godown
-          : godownEntry?.name;
+      assignmentType !== accountAssignmentType ||
+      assignmentId !==
+        (accountAssignmentType === "department"
+          ? account.departmentId
+          : account.godownId ||
+            findCatalogEntryByName(orgCatalogs.godowns, account.godown)?.id);
     if (
       !["Staff", "Admin"].includes(role) ||
       (role === "Staff" &&
-        changingAssignment &&
-        (!godownEntry || (changingGodown && !godownEntry.active))) ||
-      (role === "Admin" && godown !== null) ||
+        (!assignmentEntry || (changingAssignment && !assignmentEntry.active))) ||
       (Object.hasOwn(changes, "active") && typeof changes.active !== "boolean")
     ) {
-      setStaffAccountsError("Choose a valid account role, godown, or status.");
+      setStaffAccountsError(
+        "Choose a valid account role, active assignment, or status.",
+      );
       return false;
     }
 
@@ -1594,30 +1778,71 @@ function App() {
     setUpdatingStaffAccountId(accountId);
     setStaffAccountsError("");
     try {
-      const profileChanges = {
-        ...changes,
-        ...(Object.hasOwn(changes, "role") || Object.hasOwn(changes, "godownId")
-          ? {
-            role,
-            godown,
-            godownId:
-              role === "Staff" && orgCatalogStored
-                ? godownEntry.id
-                : deleteField(),
-          }
-          : {}),
-      };
+      const profileChanges = { ...changes };
+      delete profileChanges.assignmentType;
+      delete profileChanges.assignmentId;
+      if (Object.hasOwn(changes, "role")) profileChanges.role = role;
+      if (role === "Admin" && Object.hasOwn(changes, "role")) {
+        profileChanges.godown = null;
+        profileChanges.godownId = deleteField();
+        profileChanges.department = deleteField();
+        profileChanges.departmentId = deleteField();
+      } else if (
+        role === "Staff" &&
+        (changingAssignment ||
+          Object.hasOwn(changes, "role") ||
+          Object.hasOwn(changes, "assignmentType") ||
+          Object.hasOwn(changes, "assignmentId"))
+      ) {
+        profileChanges.role = role;
+        if (assignmentType === "department") {
+          profileChanges.department = assignmentEntry.name;
+          profileChanges.departmentId = assignmentEntry.id;
+          profileChanges.godown = deleteField();
+          profileChanges.godownId = deleteField();
+        } else {
+          profileChanges.godown = assignmentEntry.name;
+          profileChanges.godownId = assignmentEntry.id;
+          profileChanges.department = deleteField();
+          profileChanges.departmentId = deleteField();
+        }
+      }
       await updateDoc(doc(db, "users", accountId), profileChanges);
       setUserAccounts((previous) =>
         previous.map((account) =>
           account.id === accountId
             ? {
               ...account,
-              ...profileChanges,
-              godownId:
-                role === "Staff" && orgCatalogStored
-                  ? godownEntry?.id || null
-                  : null,
+              ...(Object.hasOwn(changes, "role") ? { role } : {}),
+              ...(Object.hasOwn(changes, "active")
+                ? { active: changes.active }
+                : {}),
+              ...(role === "Admin" && Object.hasOwn(changes, "role")
+                ? {
+                  godown: null,
+                  godownId: null,
+                  department: null,
+                  departmentId: null,
+                  assignmentType: null,
+                }
+                : role === "Staff" &&
+                  (changingAssignment || Object.hasOwn(changes, "role"))
+                  ? assignmentType === "department"
+                    ? {
+                      department: assignmentEntry.name,
+                      departmentId: assignmentEntry.id,
+                      godown: null,
+                      godownId: null,
+                      assignmentType,
+                    }
+                    : {
+                      godown: assignmentEntry.name,
+                      godownId: assignmentEntry.id,
+                      department: null,
+                      departmentId: null,
+                      assignmentType,
+                    }
+                  : {}),
             }
             : account,
         ),
@@ -1638,6 +1863,14 @@ function App() {
   };
 
   const scopedEmployees = useMemo(() => {
+    if (
+      currentUser?.role === "Staff" &&
+      currentUserAssignmentType === "department"
+    ) {
+      return employees.filter(
+        (employee) => employee.departmentId === currentUser.departmentId,
+      );
+    }
     if (scopedGodown === "All godowns") return employees;
     const selectedEntry = findCatalogEntryByName(
       orgCatalogs.godowns,
@@ -1655,11 +1888,17 @@ function App() {
         employee.godownId === selectedEntry.id ||
         acceptedNames.includes(employee.godown),
     );
-  }, [employees, scopedGodown, orgCatalogs.godowns]);
+  }, [
+    currentUser,
+    currentUserAssignmentType,
+    employees,
+    scopedGodown,
+    orgCatalogs.godowns,
+  ]);
   const departmentScopedEmployees = useMemo(() => {
     const department = orgCatalogs.departments[activeDepartmentId];
     const filteredEmployees =
-      activeDepartmentId === "All departments"
+      !isAdmin || activeDepartmentId === "All departments"
         ? scopedEmployees
         : !department
           ? []
@@ -1715,6 +1954,7 @@ function App() {
   }, [
     activeDepartmentId,
     employees,
+    isAdmin,
     orgCatalogs.departments,
     orgCatalogs.jobRoles,
     orgCatalogs.godowns,
@@ -1726,15 +1966,17 @@ function App() {
     [departmentScopedEmployees],
   );
   const departmentScopedDailyAttendance = useMemo(() => {
-    if (activeDepartmentId === "All departments") return visibleDailyAttendance;
+    if (!isAdmin || activeDepartmentId === "All departments") {
+      return visibleDailyAttendance;
+    }
     return visibleDailyAttendance.filter((record) =>
       record.departmentId
         ? record.departmentId === activeDepartmentId
         : departmentEmployeeIds.has(String(record.employeeId)),
     );
-  }, [activeDepartmentId, departmentEmployeeIds, visibleDailyAttendance]);
+  }, [activeDepartmentId, departmentEmployeeIds, isAdmin, visibleDailyAttendance]);
   const departmentScopedCalendarAttendance = useMemo(() => {
-    if (activeDepartmentId === "All departments") {
+    if (!isAdmin || activeDepartmentId === "All departments") {
       return visibleCalendarAttendance;
     }
     return visibleCalendarAttendance.filter((record) =>
@@ -1742,7 +1984,7 @@ function App() {
         ? record.departmentId === activeDepartmentId
         : departmentEmployeeIds.has(String(record.employeeId)),
     );
-  }, [activeDepartmentId, departmentEmployeeIds, visibleCalendarAttendance]);
+  }, [activeDepartmentId, departmentEmployeeIds, isAdmin, visibleCalendarAttendance]);
   const visibleEmployees = useMemo(
     () =>
       departmentScopedEmployees.filter((employee) =>
@@ -1753,7 +1995,7 @@ function App() {
     [departmentScopedEmployees, search],
   );
   const departmentScopedReportAttendance = useMemo(() => {
-    if (activeDepartmentId === "All departments")
+    if (!isAdmin || activeDepartmentId === "All departments")
       return visibleReportAttendance;
     const employeeIds = new Set(
       departmentScopedEmployees.map((employee) => String(employee.id)),
@@ -1763,7 +2005,7 @@ function App() {
         ? record.departmentId === activeDepartmentId
         : employeeIds.has(String(record.employeeId)),
     );
-  }, [activeDepartmentId, departmentScopedEmployees, visibleReportAttendance]);
+  }, [activeDepartmentId, departmentScopedEmployees, isAdmin, visibleReportAttendance]);
 
   const attendanceRows = useMemo(
     () =>
@@ -2134,10 +2376,13 @@ function App() {
       employee.status !== "Active" ||
       !employeeAssignmentEntry ||
       (!isAdmin &&
-        (employeeIsDepartmentAssigned ||
-          (employee.godownId && currentUser.godownId
-            ? employee.godownId !== currentUser.godownId
-            : employee.godown !== currentUser.godown))) ||
+        (currentUserAssignmentType === "department"
+          ? !employeeIsDepartmentAssigned ||
+            employee.departmentId !== currentUser.departmentId
+          : employeeIsDepartmentAssigned ||
+            (employee.godownId && currentUser.godownId
+              ? employee.godownId !== currentUser.godownId
+              : employee.godown !== currentUser.godown))) ||
       (isAdmin &&
         activeDepartmentId !== "All departments" &&
         (!employeeIsDepartmentAssigned ||
@@ -2172,12 +2417,14 @@ function App() {
 
     if (!isAdmin) {
       matchingRecordFilters.push(
-        currentUser.godownId
-          ? or(
-            where("godown", "==", currentUser.godown),
-            where("godownId", "==", currentUser.godownId),
-          )
-          : where("godown", "==", currentUser.godown),
+        currentUserAssignmentType === "department"
+          ? where("departmentId", "==", currentUser.departmentId)
+          : currentUser.godownId
+            ? or(
+              where("godown", "==", currentUser.godown),
+              where("godownId", "==", currentUser.godownId),
+            )
+            : where("godown", "==", currentUser.godown),
       );
     }
 
@@ -2486,10 +2733,18 @@ function App() {
           </div>
         ) : (
           <div className="staff-scope">
-            <div className="section-head">MY GODOWN</div>
+            <div className="section-head">
+              {currentUserAssignmentType === "department"
+                ? "MY DEPARTMENT"
+                : "MY GODOWN"}
+            </div>
             <div className="my-godown">
-              <Warehouse size={17} />
-              <span>{currentUserGodownName}</span>
+              {currentUserAssignmentType === "department" ? (
+                <Building2 size={17} />
+              ) : (
+                <Warehouse size={17} />
+              )}
+              <span>{currentUserAssignmentName}</span>
             </div>
           </div>
         )}
@@ -2589,8 +2844,9 @@ function App() {
                   setDate={setSelectedDate}
                   isAdmin={isAdmin}
                   currentUserRole={currentUser.role}
+                  assignmentType={currentUserAssignmentType}
                   activeGodown={
-                    isAdmin ? activeScopeLabel : currentUserGodownName
+                    isAdmin ? activeScopeLabel : currentUserAssignmentName
                   }
                   setActiveGodown={setActiveGodown}
                   setActiveDepartmentId={setActiveDepartmentId}
@@ -2617,8 +2873,9 @@ function App() {
                   templateLoading={employeeTemplateLoading}
                   isAdmin={isAdmin}
                   isSuperAdmin={isSuperAdmin}
+                  assignmentType={currentUserAssignmentType}
                   activeGodown={
-                    isAdmin ? activeScopeLabel : currentUserGodownName
+                    isAdmin ? activeScopeLabel : currentUserAssignmentName
                   }
                   loading={employeesLoading}
                   error={employeesError}
@@ -2644,8 +2901,9 @@ function App() {
                   setDate={setSelectedDate}
                   onMark={saveAttendance}
                   isAdmin={isAdmin}
+                  assignmentType={currentUserAssignmentType}
                   activeGodown={
-                    isAdmin ? activeScopeLabel : currentUserGodownName
+                    isAdmin ? activeScopeLabel : currentUserAssignmentName
                   }
                   loading={dailyRefreshPending}
                   hasCurrentData={dailyDataKey === dailyAttendanceKey}
@@ -2680,7 +2938,7 @@ function App() {
                     employees={visibleEmployees}
                     attendance={departmentScopedReportAttendance}
                     activeGodown={
-                      isAdmin ? activeScopeLabel : currentUserGodownName
+                      isAdmin ? activeScopeLabel : currentUserAssignmentName
                     }
                     from={reportFrom}
                     to={reportTo}
@@ -2739,7 +2997,6 @@ function App() {
                   <UsersPage
                     accounts={userAccounts}
                     catalogs={orgCatalogs}
-                    catalogStored={orgCatalogStored}
                     currentUserId={currentUser.id}
                     loading={staffAccountsLoading}
                     error={staffAccountsError}
@@ -2774,7 +3031,10 @@ function App() {
                 <SettingsPage
                   isAdmin={isAdmin}
                   isSuperAdmin={isSuperAdmin}
-                  activeGodown={isAdmin ? scopedGodown : currentUserGodownName}
+                  activeGodown={
+                    isAdmin ? scopedGodown : currentUserAssignmentName
+                  }
+                  assignmentType={currentUserAssignmentType}
                   catalogs={orgCatalogs}
                   catalogStored={orgCatalogStored}
                   loading={orgCatalogLoading}
@@ -3141,10 +3401,14 @@ function AuthLoadingScreen({
 function CreateStaffPage({ accounts, catalogs, onCancel, onCreate }) {
   const [email, setEmail] = useState("");
   const [role, setRole] = useState("Staff");
-  const [godownId, setGodownId] = useState(
+  const [assignmentType, setAssignmentType] = useState("godown");
+  const [assignmentId, setAssignmentId] = useState(
     catalogEntries(catalogs.godowns)[0]?.id || "",
   );
   const availableGodowns = catalogEntries(catalogs.godowns);
+  const availableDepartments = catalogEntries(catalogs.departments);
+  const availableAssignments =
+    assignmentType === "department" ? availableDepartments : availableGodowns;
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -3168,6 +3432,9 @@ function CreateStaffPage({ accounts, catalogs, onCancel, onCreate }) {
     if (password !== confirmPassword) {
       nextErrors.confirmPassword = "Passwords do not match.";
     }
+    if (role === "Staff" && !availableAssignments.some(({ id }) => id === assignmentId)) {
+      nextErrors.assignment = `Choose an active ${assignmentType} assignment.`;
+    }
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
@@ -3177,7 +3444,7 @@ function CreateStaffPage({ accounts, catalogs, onCancel, onCreate }) {
         email: email.trim(),
         password,
         role,
-        godownId: role === "Staff" ? godownId : null,
+        ...(role === "Staff" ? { assignmentType, assignmentId } : {}),
       });
     } catch (error) {
       setErrors({ submit: createStaffErrorMessage(error) });
@@ -3237,27 +3504,55 @@ function CreateStaffPage({ accounts, catalogs, onCancel, onCreate }) {
               </select>
               <small>
                 {role === "Staff"
-                  ? "Staff accounts are limited to one assigned godown."
+                  ? "Staff accounts are limited to one assigned godown or department."
                   : "Admin accounts can access all godowns and operational features."}
               </small>
             </div>
             {role === "Staff" && (
-              <div className="auth-field">
-                <label htmlFor="staff-godown">Assigned godown</label>
-                <select
-                  id="staff-godown"
-                  value={godownId}
-                  onChange={(event) => setGodownId(event.target.value)}
-                  required
-                >
-                  {availableGodowns.map(({ id, name }) => (
-                    <option key={id} value={id}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-                <small>This account will only see this godown.</small>
-              </div>
+              <>
+                <div className="auth-field">
+                  <label htmlFor="staff-assignment-type">Assignment type</label>
+                  <select
+                    id="staff-assignment-type"
+                    value={assignmentType}
+                    onChange={(event) => {
+                      const nextType = event.target.value;
+                      const entries =
+                        nextType === "department"
+                          ? availableDepartments
+                          : availableGodowns;
+                      setAssignmentType(nextType);
+                      setAssignmentId(entries[0]?.id || "");
+                    }}
+                    required
+                  >
+                    <option value="godown">Godown</option>
+                    <option value="department">Department</option>
+                  </select>
+                </div>
+                <div className={`auth-field ${errors.assignment ? "has-error" : ""}`}>
+                  <label htmlFor="staff-assignment">
+                    Assigned {assignmentType}
+                  </label>
+                  <select
+                    id="staff-assignment"
+                    value={assignmentId}
+                    onChange={(event) => setAssignmentId(event.target.value)}
+                    required
+                  >
+                    <option value="">Select a {assignmentType}</option>
+                    {availableAssignments.map(({ id, name }) => (
+                      <option key={id} value={id}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                  {errors.assignment && <small>{errors.assignment}</small>}
+                  <small>
+                    This account will only see its assigned {assignmentType}.
+                  </small>
+                </div>
+              </>
             )}
           </div>
           <div className="registration-passwords">
@@ -3442,6 +3737,7 @@ function Dashboard({
   setDate,
   isAdmin,
   currentUserRole,
+  assignmentType,
   activeGodown,
   setActiveGodown,
   setActiveDepartmentId,
@@ -3458,7 +3754,8 @@ function Dashboard({
   const scoped = employees.filter(
     (e) =>
       e.status === "Active" &&
-      ((isAdmin && activeGodown === "All godowns") ||
+      (!isAdmin ||
+        (activeGodown === "All godowns") ||
         (isAdmin && !selectedGodown) ||
         e.godown === activeGodown ||
         (selectedGodown &&
@@ -3486,7 +3783,7 @@ function Dashboard({
         subtitle={
           isAdmin
             ? "Here’s a snapshot of your employee register and attendance."
-            : "Manage the employee register and attendance for your assigned godown."
+            : `Manage the employee register and attendance for your assigned ${assignmentType}.`
         }
         action={
           <button
@@ -3798,8 +4095,11 @@ function EmployeeProfile({ currentUser, catalogs }) {
       createEmployeeAuditQuery(
         employeeId,
         currentUser.role,
+        currentUser.assignmentType ||
+          (currentUser.departmentId ? "department" : "godown"),
         currentUser.godown,
         currentUser.godownId,
+        currentUser.departmentId,
         appliedAuditRange,
       ),
     )
@@ -3842,6 +4142,8 @@ function EmployeeProfile({ currentUser, catalogs }) {
     auditReloadKey,
     currentUser.godown,
     currentUser.godownId,
+    currentUser.assignmentType,
+    currentUser.departmentId,
     currentUser.role,
     employeeId,
   ]);
@@ -3856,8 +4158,11 @@ function EmployeeProfile({ currentUser, catalogs }) {
         createEmployeeAuditQuery(
           employeeId,
           currentUser.role,
+          currentUser.assignmentType ||
+            (currentUser.departmentId ? "department" : "godown"),
           currentUser.godown,
           currentUser.godownId,
+          currentUser.departmentId,
           appliedAuditRange,
           auditCursor,
         ),
@@ -3926,12 +4231,16 @@ function EmployeeProfile({ currentUser, catalogs }) {
     ];
     if (currentUser.role === "Staff") {
       attendanceConstraints.push(
-        currentUser.godownId
-          ? or(
-            where("godown", "==", currentUser.godown),
-            where("godownId", "==", currentUser.godownId),
-          )
-          : where("godown", "==", currentUser.godown),
+        (currentUser.assignmentType ||
+          (currentUser.departmentId ? "department" : "godown")) ===
+        "department"
+          ? where("departmentId", "==", currentUser.departmentId)
+          : currentUser.godownId
+            ? or(
+              where("godown", "==", currentUser.godown),
+              where("godownId", "==", currentUser.godownId),
+            )
+            : where("godown", "==", currentUser.godown),
       );
     }
 
@@ -3999,6 +4308,8 @@ function EmployeeProfile({ currentUser, catalogs }) {
   }, [
     currentUser.godown,
     currentUser.id,
+    currentUser.assignmentType,
+    currentUser.departmentId,
     currentUser.role,
     employeeId,
     reloadKey,
@@ -4369,6 +4680,7 @@ function Employees({
   templateLoading,
   isAdmin,
   isSuperAdmin,
+  assignmentType,
   activeGodown,
   loading,
   error,
@@ -4418,7 +4730,11 @@ function Employees({
           </select>
         </label>
         <div className="filter-context">
-          <Warehouse size={15} />
+          {assignmentType === "department" ? (
+            <Building2 size={15} />
+          ) : (
+            <Warehouse size={15} />
+          )}
           {activeGodown}
         </div>
       </div>
@@ -4554,6 +4870,7 @@ function Attendance({
   setDate,
   onMark,
   isAdmin,
+  assignmentType,
   activeGodown,
   loading,
   hasCurrentData,
@@ -4622,7 +4939,11 @@ function Attendance({
           Today
         </button>
         <div className="filter-context">
-          <Warehouse size={15} />
+          {assignmentType === "department" ? (
+            <Building2 size={15} />
+          ) : (
+            <Warehouse size={15} />
+          )}
           {activeGodown}
         </div>
         <div className="control-spacer" />
@@ -5207,7 +5528,6 @@ function Reports({
 function UsersPage({
   accounts,
   catalogs,
-  catalogStored,
   currentUserId,
   loading,
   error,
@@ -5221,7 +5541,7 @@ function UsersPage({
       <PageHeading
         eyebrow="ACCESS CONTROL"
         title="User management"
-        subtitle="Manage account roles, godown assignments, and access."
+        subtitle="Manage account roles, assignments, and access."
         action={
           <button className="btn btn-primary" onClick={onCreate}>
             <Plus size={16} /> Create account
@@ -5235,9 +5555,9 @@ function UsersPage({
         <div>
           <strong>SuperAdmin account management</strong>
           <span>
-            Staff accounts are limited to one assigned godown. Your own role
-            cannot be changed, and the last active Admin cannot be demoted or
-            deactivated here.
+            Staff accounts are limited to one assigned godown or department.
+            Your own role cannot be changed, and the last active Admin cannot
+            be demoted or deactivated here.
           </span>
         </div>
       </div>
@@ -5263,7 +5583,7 @@ function UsersPage({
               <tr>
                 <th>USER</th>
                 <th>ACCOUNT ROLE</th>
-                <th>ASSIGNED GODOWN</th>
+                <th>ASSIGNMENT</th>
                 <th>STATUS</th>
                 <th>ACCESS</th>
               </tr>
@@ -5281,7 +5601,6 @@ function UsersPage({
                   key={account.id}
                   account={account}
                   catalogs={catalogs}
-                  catalogStored={catalogStored}
                   currentUserId={currentUserId}
                   disabled={Boolean(updatingAccountId)}
                   onUpdate={onUpdate}
@@ -5305,53 +5624,82 @@ function UsersPage({
 function UserAccountRow({
   account,
   catalogs,
-  catalogStored,
   currentUserId,
   disabled,
   onUpdate,
 }) {
   const [pendingRole, setPendingRole] = useState(null);
+  const [pendingAssignmentType, setPendingAssignmentType] = useState(null);
+  const [pendingAssignmentId, setPendingAssignmentId] = useState(null);
   const role = pendingRole || account.role;
   const canEditRole = account.id !== currentUserId;
+  const accountAssignmentType =
+    account.assignmentType ||
+    (account.departmentId ? "department" : account.godown ? "godown" : null);
   const legacyGodown = !account.godownId
     ? findCatalogEntryByName(catalogs.godowns, account.godown)
     : null;
 
   useEffect(() => {
     setPendingRole(null);
-  }, [account.role, account.godown, account.godownId]);
+    setPendingAssignmentType(null);
+    setPendingAssignmentId(null);
+  }, [
+    account.role,
+    account.godown,
+    account.godownId,
+    account.department,
+    account.departmentId,
+  ]);
 
   const selectRole = (nextRole) => {
     if (nextRole === account.role) {
       setPendingRole(null);
+      setPendingAssignmentType(null);
+      setPendingAssignmentId(null);
       return;
     }
     if (nextRole === "Staff" && account.role === "Admin") {
       setPendingRole("Staff");
+      setPendingAssignmentType("godown");
+      setPendingAssignmentId("");
       return;
     }
-    void onUpdate(account.id, {
-      role: nextRole,
-      ...(nextRole === "Admin"
-        ? { godown: null, godownId: null }
-        : {
-          godown: account.godown,
-          godownId: account.godownId,
-        }),
-    });
+    void onUpdate(account.id, { role: nextRole });
   };
 
-  const selectGodown = async (nextGodownId) => {
-    const entry = catalogEntries(catalogs.godowns).find(
-      (godown) => godown.id === nextGodownId,
+  const assignmentType =
+    pendingAssignmentType || accountAssignmentType || "godown";
+  const assignmentCatalog =
+    assignmentType === "department" ? catalogs.departments : catalogs.godowns;
+  const existingAssignmentId =
+    accountAssignmentType === "department"
+      ? account.departmentId
+      : account.godownId || legacyGodown?.id || "";
+  const assignmentId =
+    pendingAssignmentId !== null
+      ? pendingAssignmentId
+      : pendingAssignmentType
+        ? ""
+        : existingAssignmentId;
+
+  const selectAssignment = async (nextAssignmentId) => {
+    const entry = catalogEntries(assignmentCatalog, {
+      includeArchived: true,
+    }).find(
+      (assignment) => assignment.id === nextAssignmentId,
     );
     if (!entry) return;
-    const changes =
-      pendingRole === "Staff"
-        ? { role: "Staff", godown: entry.name, godownId: entry.id }
-        : { godown: entry.name, godownId: entry.id };
-    const updated = await onUpdate(account.id, changes);
-    if (updated && pendingRole) setPendingRole(null);
+    const updated = await onUpdate(account.id, {
+      role: "Staff",
+      assignmentType,
+      assignmentId: entry.id,
+    });
+    if (updated) {
+      setPendingRole(null);
+      setPendingAssignmentType(null);
+      setPendingAssignmentId(null);
+    }
   };
 
   return (
@@ -5385,25 +5733,37 @@ function UserAccountRow({
       </td>
       <td>
         {SUPER_ADMIN_UIDS.includes(account.id) ? (
-          <span className="muted-small">All godowns</span>
+          <span className="muted-small">All godowns and departments</span>
         ) : role === "Staff" ? (
           <>
             <select
               className="staff-godown-select"
-              aria-label={`Assigned godown for ${account.email}`}
-              value={
-                pendingRole === "Staff"
-                  ? ""
-                  : account.godownId || legacyGodown?.id || ""
-              }
-              required
-              disabled={disabled}
-              onChange={(event) => void selectGodown(event.target.value)}
+              aria-label={`Assignment type for ${account.email}`}
+              value={assignmentType}
+              disabled={disabled || !canEditRole}
+              onChange={(event) => {
+                setPendingAssignmentType(event.target.value);
+                setPendingAssignmentId("");
+              }}
             >
-              <option value="">Select a godown</option>
-              {catalogEntries(catalogs.godowns, { includeArchived: true })
+              <option value="godown">Godown</option>
+              <option value="department">Department</option>
+            </select>
+            <select
+              className="staff-godown-select"
+              aria-label={`Assigned ${assignmentType} for ${account.email}`}
+              value={assignmentId}
+              required
+              disabled={disabled || !canEditRole}
+              onChange={(event) => void selectAssignment(event.target.value)}
+            >
+              <option value="">Select a {assignmentType}</option>
+              {catalogEntries(assignmentCatalog, { includeArchived: true })
                 .filter(
-                  (entry) => entry.active || entry.id === account.godownId,
+                  (entry) =>
+                    entry.active ||
+                    (assignmentType === accountAssignmentType &&
+                      entry.id === existingAssignmentId),
                 )
                 .map(({ id, name, active }) => (
                   <option key={id} value={id}>
@@ -5411,19 +5771,9 @@ function UserAccountRow({
                   </option>
                 ))}
             </select>
-            {!pendingRole && catalogStored && legacyGodown?.active && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-small"
-                disabled={disabled}
-                onClick={() => void selectGodown(legacyGodown.id)}
-              >
-                Save assignment
-              </button>
-            )}
           </>
         ) : (
-          <span className="muted-small">All godowns</span>
+          <span className="muted-small">All godowns and departments</span>
         )}
       </td>
       <td>
@@ -5455,6 +5805,7 @@ function SettingsPage({
   isAdmin,
   isSuperAdmin,
   activeGodown,
+  assignmentType,
   catalogs,
   catalogStored,
   loading,
@@ -5590,14 +5941,14 @@ function SettingsPage({
           <p>
             {isAdmin
               ? `You are signed in as ${isSuperAdmin ? "SuperAdmin" : "Admin"}.`
-              : `Your Staff account is assigned to ${activeGodown}.`}
+              : `Your Staff account is assigned to ${assignmentType === "department" ? "Department" : "Godown"}: ${activeGodown}.`}
           </p>
           <span className="settings-meta">
             {isSuperAdmin
-              ? "SuperAdmin · all godowns"
+              ? "SuperAdmin · all godowns and departments"
               : isAdmin
-                ? "Admin · all godowns"
-                : `Staff · ${activeGodown}`}
+                ? "Admin · all godowns and departments"
+                : `Staff · ${assignmentType === "department" ? "Department" : "Godown"}: ${activeGodown}`}
           </span>
         </div>
         <div className="panel settings-card">

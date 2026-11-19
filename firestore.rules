@@ -10,11 +10,23 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function hasNoAccountAssignment(profile) {
+      return !profile.keys().hasAny([
+        "godownId",
+        "department",
+        "departmentId"
+      ]) && (
+        !profile.keys().hasAny(["godown"])
+        || profile.godown == null
+      );
+    }
+
     function profileCanAccessAll(profile) {
-      return profile.role == "Admin"
+      return (profile.role == "Admin" && hasNoAccountAssignment(profile))
         || (
           request.auth.uid in protectedSuperAdminUids()
           && profile.role == "SuperAdmin"
+          && hasNoAccountAssignment(profile)
         );
     }
 
@@ -40,7 +52,8 @@ service cloud.firestore {
       return profileExists
         && profile.active == true
         && request.auth.uid in protectedSuperAdminUids()
-        && profile.role == "SuperAdmin";
+        && profile.role == "SuperAdmin"
+        && hasNoAccountAssignment(profile);
     }
 
     function isAdmin() {
@@ -130,6 +143,7 @@ service cloud.firestore {
 
     function staffCanAccessGodown(profile, godown, godownId) {
       return profile.role == "Staff"
+        && !profile.keys().hasAny(["department", "departmentId"])
         && (
           profile.keys().hasAny(["godownId"])
           ? (
@@ -271,18 +285,47 @@ service cloud.firestore {
         );
     }
 
-    function validNewAccountGodownId(data) {
-      return data.role == "Admin"
-        ? !data.keys().hasAny(["godownId"])
-        : data.role == "Staff" && validGodownAssignment(data);
+    function validDepartmentAccountAssignment(data, requireActive) {
+      return data.keys().hasAll(["department", "departmentId"])
+        && !data.keys().hasAny(["godown", "godownId"])
+        && data.department is string
+        && data.department.size() > 0
+        && catalogReferenceValid(
+          "departments",
+          data.departmentId,
+          data.department,
+          requireActive
+        );
     }
 
-    function validRetainedAccountGodownId(data, existingData) {
-      return data.role == "Admin"
-        ? !data.keys().hasAny(["godownId"])
-        : data.role == "Staff"
-          && (
-            existingData.keys().hasAny(["godownId"])
+    function validExistingAccountGodownAssignment(data) {
+      return data.keys().hasAny(["godown"])
+        && !data.keys().hasAny(["department", "departmentId"])
+        && validExistingGodownAssignment(data);
+    }
+
+    function validExistingAccountDepartmentAssignment(data) {
+      return validDepartmentAccountAssignment(data, false);
+    }
+
+    function validNewAccountAssignment(data) {
+      return data.role == "Staff"
+        && (
+          (
+            data.keys().hasAny(["godown"])
+            && !data.keys().hasAny(["department", "departmentId"])
+            && validGodownAssignment(data)
+          )
+          || validDepartmentAccountAssignment(data, true)
+        );
+    }
+
+    function validRetainedAccountGodownAssignment(data, existingData) {
+      return data.keys().hasAny(["department", "departmentId"])
+        ? false
+        : existingData.keys().hasAny(["department", "departmentId"])
+          ? validGodownAssignment(data)
+          : data.keys().hasAny(["godownId"])
             ? validRetainedCatalogId(
                 data,
                 existingData,
@@ -290,30 +333,62 @@ service cloud.firestore {
                 "godownId",
                 "godown"
               )
-            : data.keys().hasAny(["godownId"])
-              ? validOptionalCatalogId(
-                  data,
-                  "godowns",
-                  "godownId",
-                  "godown"
-                )
+            : existingData.keys().hasAny(["godownId"])
+              ? false
               : data.godown == existingData.godown
+                && validExistingGodownAssignment(data);
+    }
+
+    function validRetainedAccountDepartmentAssignment(data, existingData) {
+      return data.keys().hasAny(["godown", "godownId"])
+        ? false
+        : validDepartmentAccountAssignment(
+            data,
+            !(
+              existingData.keys().hasAny(["departmentId"])
+              && data.departmentId == existingData.departmentId
+            )
+          );
+    }
+
+    function validRetainedAccountAssignment(data, existingData) {
+      return data.role == "Admin"
+        ? data.keys().hasAll(["godown"])
+          && data.godown == null
+          && !data.keys().hasAny([
+            "godownId",
+            "department",
+            "departmentId"
+          ])
+        : data.role == "Staff"
+          && (
+            data.keys().hasAny(["department", "departmentId"])
+            ? validRetainedAccountDepartmentAssignment(data, existingData)
+            : validRetainedAccountGodownAssignment(data, existingData)
           );
     }
 
     function validAccountAccess(data) {
-      return data.keys().hasAll(["role", "active", "godown"])
+      return data.keys().hasAll(["role", "active"])
         && data.role in ["Admin", "Staff"]
         && data.active is bool
         && (
           (
             data.role == "Admin"
+            && data.keys().hasAll(["godown"])
             && data.godown == null
-            && !data.keys().hasAny(["godownId"])
+            && !data.keys().hasAny([
+              "godownId",
+              "department",
+              "departmentId"
+            ])
           )
           || (
             data.role == "Staff"
-            && validExistingGodownAssignment(data)
+            && (
+              validExistingAccountGodownAssignment(data)
+              || validExistingAccountDepartmentAssignment(data)
+            )
           )
         );
     }
@@ -331,12 +406,37 @@ service cloud.firestore {
         && (
           profileCanAccessAll(profile)
           || (
-            employeeHasGodownAssignment(data)
-            && !employeeHasDepartmentAssignment(data)
-            && staffCanAccessGodown(
-              profile,
-              data.get("godown", null),
-              data.get("godownId", null)
+            profile.role == "Staff"
+            && (
+              (
+                employeeHasGodownAssignment(data)
+                && !employeeHasDepartmentAssignment(data)
+                && staffCanAccessGodown(
+                  profile,
+                  data.get("godown", null),
+                  data.get("godownId", null)
+                )
+              )
+              || (
+                profile.keys().hasAll(["department", "departmentId"])
+                && !profile.keys().hasAny(["godown", "godownId"])
+                && catalogReferenceValid(
+                  "departments",
+                  profile.departmentId,
+                  profile.department,
+                  false
+                )
+                && employeeHasDepartmentAssignment(data)
+                && !employeeHasGodownAssignment(data)
+                && data.get("departmentId", null) == profile.departmentId
+                && data.get("department", null) is string
+                && catalogReferenceValid(
+                  "departments",
+                  data.departmentId,
+                  data.department,
+                  false
+                )
+              )
             )
           )
         );
@@ -703,12 +803,37 @@ service cloud.firestore {
         && (
           profileCanAccessAll(profile)
           || (
-            attendanceHasGodownAssignment(data)
-            && !attendanceHasDepartmentAssignment(data)
-            && staffCanAccessGodown(
-              profile,
-              data.get("godown", null),
-              data.get("godownId", null)
+            profile.role == "Staff"
+            && (
+              (
+                attendanceHasGodownAssignment(data)
+                && !attendanceHasDepartmentAssignment(data)
+                && staffCanAccessGodown(
+                  profile,
+                  data.get("godown", null),
+                  data.get("godownId", null)
+                )
+              )
+              || (
+                profile.keys().hasAll(["department", "departmentId"])
+                && !profile.keys().hasAny(["godown", "godownId"])
+                && catalogReferenceValid(
+                  "departments",
+                  profile.departmentId,
+                  profile.department,
+                  false
+                )
+                && attendanceHasDepartmentAssignment(data)
+                && !attendanceHasGodownAssignment(data)
+                && data.get("departmentId", null) == profile.departmentId
+                && data.get("departmentName", null) is string
+                && catalogReferenceValid(
+                  "departments",
+                  data.departmentId,
+                  data.departmentName,
+                  false
+                )
+              )
             )
           )
         );
@@ -768,7 +893,10 @@ service cloud.firestore {
       allow create: if isSuperAdmin()
         && !(userId in protectedSuperAdminUids())
         && validAccountAccess(request.resource.data)
-        && validNewAccountGodownId(request.resource.data)
+        && (
+          request.resource.data.role == "Admin"
+          || validNewAccountAssignment(request.resource.data)
+        )
         && request.resource.data.keys().hasAll([
           "email",
           "createdAt"
@@ -778,6 +906,8 @@ service cloud.firestore {
           "active",
           "godown",
           "godownId",
+          "department",
+          "departmentId",
           "email",
           "createdAt"
         ])
@@ -788,7 +918,7 @@ service cloud.firestore {
         && !(userId in protectedSuperAdminUids())
         && userId != request.auth.uid
         && validAccountAccess(request.resource.data)
-        && validRetainedAccountGodownId(
+        && validRetainedAccountAssignment(
           request.resource.data,
           resource.data
         )
@@ -798,6 +928,8 @@ service cloud.firestore {
           "role",
           "godown",
           "godownId",
+          "department",
+          "departmentId",
           "active"
         ]);
 
