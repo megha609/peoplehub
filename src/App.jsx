@@ -294,9 +294,9 @@ function createEmployeeAuditQuery(
   range,
   cursor = null,
 ) {
-  const constraints = [where("employeeId", "==", String(employeeId))];
+  const filters = [where("employeeId", "==", String(employeeId))];
   if (role === "Staff") {
-    constraints.push(
+    filters.push(
       assignmentType === "department"
         ? where("departmentId", "==", departmentId)
         : godownId
@@ -305,12 +305,15 @@ function createEmployeeAuditQuery(
     );
   }
   if (range.from) {
-    constraints.push(where("changedAt", ">=", localDateBoundary(range.from)));
+    filters.push(where("changedAt", ">=", localDateBoundary(range.from)));
   }
   if (range.to) {
-    constraints.push(where("changedAt", "<", localDateBoundary(range.to, 1)));
+    filters.push(where("changedAt", "<", localDateBoundary(range.to, 1)));
   }
-  constraints.push(orderBy("changedAt", "desc"));
+  const constraints = [
+    and(...filters),
+    orderBy("changedAt", "desc"),
+  ];
   if (cursor) constraints.push(startAfter(cursor));
   constraints.push(limit(employeeAuditPageSize + 1));
   return query(collection(db, "attendanceAudit"), ...constraints);
@@ -4079,6 +4082,8 @@ function EmployeeProfile({ currentUser, catalogs }) {
   const [error, setError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const [month, setMonth] = useState(() => firstDayOfMonth(new Date()));
+  const staffProfileLoaded =
+    currentUser.role !== "Staff" || employee?.id === employeeId;
 
   useEffect(() => {
     let active = true;
@@ -4090,6 +4095,13 @@ function EmployeeProfile({ currentUser, catalogs }) {
     setAuditRecords([]);
     setAuditCursor(null);
     setAuditHasMore(false);
+
+    if (!staffProfileLoaded) {
+      setAuditLoading(false);
+      return () => {
+        active = false;
+      };
+    }
 
     getDocsFromServer(
       createEmployeeAuditQuery(
@@ -4146,6 +4158,7 @@ function EmployeeProfile({ currentUser, catalogs }) {
     currentUser.departmentId,
     currentUser.role,
     employeeId,
+    staffProfileLoaded,
   ]);
 
   const loadMoreAudit = async () => {
@@ -4218,38 +4231,45 @@ function EmployeeProfile({ currentUser, catalogs }) {
     setEmployee(null);
     setRecords([]);
 
-    const employeeRequest = getDoc(doc(db, "employees", employeeId))
+    getDoc(doc(db, "employees", employeeId))
       .then((snapshot) =>
         snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } : null,
       )
       .catch((readError) => {
         if (readError.code === "permission-denied") return null;
         throw readError;
-      });
-    const attendanceConstraints = [
-      where("employeeId", "==", String(employeeId)),
-    ];
-    if (currentUser.role === "Staff") {
-      attendanceConstraints.push(
-        (currentUser.assignmentType ||
-          (currentUser.departmentId ? "department" : "godown")) ===
-        "department"
-          ? where("departmentId", "==", currentUser.departmentId)
-          : currentUser.godownId
-            ? or(
-              where("godown", "==", currentUser.godown),
-              where("godownId", "==", currentUser.godownId),
-            )
-            : where("godown", "==", currentUser.godown),
-      );
-    }
-
-    Promise.all([
-      employeeRequest,
-      getDocs(query(collection(db, "attendance"), ...attendanceConstraints)),
-    ])
-      .then(([employeeRecord, attendanceSnapshot]) => {
+      })
+      .then(async (employeeRecord) => {
         if (!active) return;
+        if (currentUser.role === "Staff" && !employeeRecord) {
+          setError(
+            "This employee profile is unavailable, or it is outside your assigned area.",
+          );
+          return;
+        }
+
+        const attendanceFilters = [
+          where("employeeId", "==", String(employeeId)),
+        ];
+        if (currentUser.role === "Staff") {
+          attendanceFilters.push(
+            (currentUser.assignmentType ||
+              (currentUser.departmentId ? "department" : "godown")) ===
+            "department"
+              ? where("departmentId", "==", currentUser.departmentId)
+              : currentUser.godownId
+                ? or(
+                  where("godown", "==", currentUser.godown),
+                  where("godownId", "==", currentUser.godownId),
+                )
+                : where("godown", "==", currentUser.godown),
+          );
+        }
+        const attendanceSnapshot = await getDocs(
+          query(collection(db, "attendance"), and(...attendanceFilters)),
+        );
+        if (!active) return;
+
         const history = attendanceSnapshot.docs
           .map((attendanceDoc) => ({
             id: attendanceDoc.id,
@@ -4311,6 +4331,7 @@ function EmployeeProfile({ currentUser, catalogs }) {
     currentUser.assignmentType,
     currentUser.departmentId,
     currentUser.role,
+    currentUser.godownId,
     employeeId,
     reloadKey,
   ]);
